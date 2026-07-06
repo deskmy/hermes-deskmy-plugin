@@ -7,7 +7,7 @@ relays messages bidirectionally between DeskMy chats and the Hermes agent.
 Architecture:
   - Receiving: WebSocket (preferred) or REST polling (fallback)
   - Sending:   DeskMy Hermes webhook endpoints (POST /webhook/hermes/)
-  - Auth:      JWT access tokens (10-day expiry, auto-refresh) + webhook JWT
+  - Auth:      JWT access token (10-day expiry, auto-refresh) — same token for all endpoints
   - Cron:      Standalone webhook sender for out-of-process delivery
 
 Configuration in config.yaml::
@@ -17,19 +17,14 @@ Configuration in config.yaml::
         deskmy:
           enabled: true
           extra:
-            backend_url: https://api.deskmy.com
-            ws_url: wss://api.deskmy.com:9001
-            webhook_token: <hermes_webhook_jwt>
             api_token: <jwt_access_token>
-            refresh_token: <jwt_refresh_token>
             user_id: 1
             company_id: 456
             agent_id: hermes-deskmy
             home_channel: "123"
 
 Or via environment variables:
-    DESKMY_BACKEND_URL, DESKMY_WS_URL, DESKMY_WEBHOOK_TOKEN,
-    DESKMY_API_TOKEN, DESKMY_REFRESH_TOKEN, DESKMY_USER_ID,
+    DESKMY_API_TOKEN, DESKMY_USER_ID,
     DESKMY_COMPANY_ID, DESKMY_AGENT_ID, DESKMY_HOME_CHANNEL
 """
 
@@ -59,36 +54,43 @@ from gateway.config import Platform
 
 async def _refresh_jwt_token(
     backend_url: str,
-    refresh_token: str,
+    old_token: str,
     http_session=None,
 ) -> Optional[str]:
-    """Refresh a DeskMy JWT access token using the refresh token.
+    """Refresh a DeskMy JWT token using the dedicated Hermes refresh endpoint.
+
+    Sends the old (possibly expired) token as a Bearer header to
+    POST /webhook/hermes/refresh/. The endpoint decodes it with
+    verify_exp=False, generates a fresh AccessToken, and returns it.
 
     Returns the new access token string, or None on failure.
     """
     import aiohttp
 
-    url = f"{backend_url.rstrip('/')}/auth/token/refresh/"
-    payload = {"refresh": refresh_token}
+    url = f"{backend_url.rstrip('/')}/webhook/hermes/refresh/"
+    headers = {
+        "Authorization": f"Bearer {old_token}",
+        "Content-Type": "application/json",
+    }
     try:
         if http_session:
-            async with http_session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            async with http_session.post(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     new_token = data.get("access")
                     if new_token:
-                        logger.info("DeskMy: successfully refreshed JWT access token")
+                        logger.info("DeskMy: successfully refreshed JWT token via hermes/refresh/")
                         return new_token
                 logger.warning("DeskMy: token refresh failed (HTTP %s)", resp.status)
                 return None
         else:
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                async with session.post(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         new_token = data.get("access")
                         if new_token:
-                            logger.info("DeskMy: successfully refreshed JWT access token")
+                            logger.info("DeskMy: successfully refreshed JWT token via hermes/refresh/")
                             return new_token
                     logger.warning("DeskMy: token refresh failed (HTTP %s)", resp.status)
                     return None
@@ -114,26 +116,24 @@ class DeskMyAdapter(BasePlatformAdapter):
 
         extra = getattr(config, "extra", {}) or {}
 
-        # REST API base URL (no /api/v1 prefix — endpoints at root)
+        # REST API base URL — hardcoded default, overridable via env
         self.backend_url = (
             os.getenv("DESKMY_BACKEND_URL")
             or extra.get("backend_url", "")
+            or "https://api.deskmy.com"
         ).rstrip("/")
 
-        # WebSocket URL (independently configurable)
+        # WebSocket URL — auto-derived from backend URL, overridable via env
         ws_url = os.getenv("DESKMY_WS_URL") or extra.get("ws_url", "")
-        if not ws_url and self.backend_url:
-            # Derive from backend URL: https://host -> wss://host:9001
+        if not ws_url:
             host = self.backend_url.replace("https://", "").replace("http://", "")
             use_ssl = self.backend_url.startswith("https://")
             scheme = "wss" if use_ssl else "ws"
             ws_url = f"{scheme}://{host}:9001"
         self.ws_url = ws_url
 
-        # Auth tokens
+        # Auth token — single JWT used for REST API, WebSocket, and webhook endpoints
         self.api_token = os.getenv("DESKMY_API_TOKEN") or extra.get("api_token", "")
-        self.refresh_token = os.getenv("DESKMY_REFRESH_TOKEN") or extra.get("refresh_token", "")
-        self.webhook_token = os.getenv("DESKMY_WEBHOOK_TOKEN") or extra.get("webhook_token", "")
 
         # User / company IDs for WebSocket
         self.user_id = str(
@@ -196,40 +196,32 @@ class DeskMyAdapter(BasePlatformAdapter):
     async def connect(self) -> bool:
         """Connect to DeskMy and start receiving messages."""
         if not self.backend_url or not self.api_token:
-            logger.error("DeskMy: backend URL and API token must be configured")
+            logger.error("DeskMy: API token must be configured")
             self._set_fatal_error(
                 "config_missing",
-                "DESKMY_BACKEND_URL and DESKMY_API_TOKEN must be set",
+                "DESKMY_API_TOKEN must be set",
                 retryable=False,
             )
             return False
 
         # Verify the API token is valid
         if not await self._verify_token():
-            # Try refreshing if we have a refresh token
-            if self.refresh_token:
-                new_token = await _refresh_jwt_token(self.backend_url, self.refresh_token)
-                if new_token:
-                    self.api_token = new_token
-                    os.environ["DESKMY_API_TOKEN"] = new_token
-                    if not await self._verify_token():
-                        self._set_fatal_error(
-                            "auth_failed",
-                            "DeskMy token validation failed after refresh",
-                            retryable=True,
-                        )
-                        return False
-                else:
+            # Try refreshing using the same token
+            new_token = await _refresh_jwt_token(self.backend_url, self.api_token)
+            if new_token:
+                self.api_token = new_token
+                os.environ["DESKMY_API_TOKEN"] = new_token
+                if not await self._verify_token():
                     self._set_fatal_error(
                         "auth_failed",
-                        "DeskMy token refresh failed",
+                        "DeskMy token validation failed after refresh",
                         retryable=True,
                     )
                     return False
             else:
                 self._set_fatal_error(
                     "auth_failed",
-                    "DeskMy token validation failed and no refresh token configured",
+                    "DeskMy token validation failed and refresh failed",
                     retryable=True,
                 )
                 return False
@@ -561,15 +553,14 @@ class DeskMyAdapter(BasePlatformAdapter):
         try:
             async with self._http_session.get(url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status == 401:
-                    # Token expired — try refresh
-                    if self.refresh_token:
-                        new_token = await _refresh_jwt_token(
-                            self.backend_url, self.refresh_token, self._http_session
-                        )
-                        if new_token:
-                            self.api_token = new_token
-                            os.environ["DESKMY_API_TOKEN"] = new_token
-                            return  # Will retry on next poll cycle
+                    # Token expired — try refresh using same token
+                    new_token = await _refresh_jwt_token(
+                        self.backend_url, self.api_token, self._http_session
+                    )
+                    if new_token:
+                        self.api_token = new_token
+                        os.environ["DESKMY_API_TOKEN"] = new_token
+                        return  # Will retry on next poll cycle
                     return
                 if resp.status != 200:
                     return
@@ -603,9 +594,9 @@ class DeskMyAdapter(BasePlatformAdapter):
         }
 
     def _webhook_headers(self) -> dict:
-        """Return authorization headers for webhook endpoints."""
+        """Return authorization headers for webhook endpoints (same token as REST API)."""
         return {
-            "Authorization": f"Bearer {self.webhook_token}",
+            "Authorization": f"Bearer {self.api_token}",
             "Content-Type": "application/json",
         }
 
@@ -621,10 +612,6 @@ class DeskMyAdapter(BasePlatformAdapter):
         Uses the dedicated Hermes webhook endpoint (POST /webhook/hermes/)
         which supports message deduplication via agent_message_id.
         """
-        if not self.webhook_token:
-            # Fallback to REST API if no webhook token
-            return await self._send_via_rest(chat_id, content, reply_to, metadata)
-
         return await self._send_via_webhook(chat_id, content, reply_to, metadata)
 
     async def _send_via_webhook(
@@ -717,24 +704,23 @@ class DeskMyAdapter(BasePlatformAdapter):
                     data = await resp.json()
                     return SendResult(success=True, message_id=str(data.get("id", "")))
                 elif resp.status == 401:
-                    # Try token refresh
-                    if self.refresh_token:
-                        new_token = await _refresh_jwt_token(
-                            self.backend_url, self.refresh_token, self._http_session
-                        )
-                        if new_token:
-                            self.api_token = new_token
-                            os.environ["DESKMY_API_TOKEN"] = new_token
-                            # Retry once
-                            async with self._http_session.post(
-                                url,
-                                json=payload,
-                                headers=self._auth_headers(),
-                                timeout=aiohttp.ClientTimeout(total=15),
-                            ) as resp2:
-                                if resp2.status == 201:
-                                    data = await resp2.json()
-                                    return SendResult(success=True, message_id=str(data.get("id", "")))
+                    # Try token refresh using same token
+                    new_token = await _refresh_jwt_token(
+                        self.backend_url, self.api_token, self._http_session
+                    )
+                    if new_token:
+                        self.api_token = new_token
+                        os.environ["DESKMY_API_TOKEN"] = new_token
+                        # Retry once
+                        async with self._http_session.post(
+                            url,
+                            json=payload,
+                            headers=self._auth_headers(),
+                            timeout=aiohttp.ClientTimeout(total=15),
+                        ) as resp2:
+                            if resp2.status == 201:
+                                data = await resp2.json()
+                                return SendResult(success=True, message_id=str(data.get("id", "")))
                     return SendResult(success=False, error="Authentication failed")
                 else:
                     error_text = await resp.text()
@@ -844,8 +830,7 @@ class DeskMyAdapter(BasePlatformAdapter):
 def check_requirements() -> bool:
     """Check if DeskMy is minimally configured."""
     return bool(
-        os.getenv("DESKMY_BACKEND_URL")
-        and os.getenv("DESKMY_API_TOKEN")
+        os.getenv("DESKMY_API_TOKEN")
         and os.getenv("DESKMY_USER_ID")
     )
 
@@ -853,10 +838,9 @@ def check_requirements() -> bool:
 def validate_config(config) -> bool:
     """Validate that the platform config has enough info to connect."""
     extra = getattr(config, "extra", {}) or {}
-    url = os.getenv("DESKMY_BACKEND_URL") or extra.get("backend_url", "")
     token = os.getenv("DESKMY_API_TOKEN") or extra.get("api_token", "")
     user_id = os.getenv("DESKMY_USER_ID") or extra.get("user_id", "")
-    return bool(url and token and user_id)
+    return bool(token and user_id)
 
 
 def is_connected(config) -> bool:
@@ -873,34 +857,23 @@ def interactive_setup() -> None:
 
     print_header("DeskMy")
 
-    existing_url = get_env_value("DESKMY_BACKEND_URL")
-    if existing_url:
-        print_info(f"DeskMy: already configured (URL: {existing_url})")
+    existing_token = get_env_value("DESKMY_API_TOKEN")
+    if existing_token:
+        print_info("DeskMy: already configured")
         if not prompt_yes_no("Reconfigure DeskMy?", False):
             return
 
     print_info("Connect Hermes to your DeskMy instance.")
-    print_info("   You need:")
-    print_info("   1. A JWT access token (POST /auth/token/ with username+password)")
-    print_info("   2. A Hermes webhook token (generate via: python generate_hermes_token.py)")
-    print_info("   3. Your user ID (integer)")
+    print_info("   You need (from DeskMy admin → Create Agent → type: Hermes):")
+    print_info("   1. API token (JWT, shown in DeskMy after agent creation)")
+    print_info("   2. Your user ID (integer)")
     print()
 
-    url = prompt("DeskMy backend URL (e.g. https://api.deskmy.com)", default=existing_url or "")
-    if not url:
-        print_warning("URL is required — skipping DeskMy setup")
-        return
-    save_env_value("DESKMY_BACKEND_URL", url.strip())
-
-    api_token = prompt("JWT access token", password=True)
+    api_token = prompt("API token (JWT)", password=True)
     if not api_token:
         print_warning("API token is required — skipping DeskMy setup")
         return
     save_env_value("DESKMY_API_TOKEN", api_token)
-
-    refresh_token = prompt("JWT refresh token (optional, for auto-renewal)", password=True, default="")
-    if refresh_token:
-        save_env_value("DESKMY_REFRESH_TOKEN", refresh_token)
 
     user_id = prompt("Your DeskMy user ID (integer)", default=get_env_value("DESKMY_USER_ID") or "")
     if not user_id:
@@ -908,21 +881,8 @@ def interactive_setup() -> None:
         return
     save_env_value("DESKMY_USER_ID", user_id.strip())
 
-    webhook_token = prompt("Hermes webhook token (for sending messages)", password=True)
-    if webhook_token:
-        save_env_value("DESKMY_WEBHOOK_TOKEN", webhook_token)
-    else:
-        print_warning("No webhook token — will use REST API for sending (requires user JWT)")
-
     print()
     print_info("🔧 Optional configuration")
-
-    ws_url = prompt(
-        "WebSocket URL (or empty to auto-derive from backend URL)",
-        default=get_env_value("DESKMY_WS_URL") or "",
-    )
-    if ws_url:
-        save_env_value("DESKMY_WS_URL", ws_url.strip())
 
     company_id = prompt(
         "Company ID (optional, for WebSocket)",
@@ -964,29 +924,15 @@ def interactive_setup() -> None:
 
 def _env_enablement() -> dict | None:
     """Seed PlatformConfig.extra from env vars during gateway config load."""
-    url = os.getenv("DESKMY_BACKEND_URL", "").strip()
     token = os.getenv("DESKMY_API_TOKEN", "").strip()
     user_id = os.getenv("DESKMY_USER_ID", "").strip()
-    if not (url and token and user_id):
+    if not (token and user_id):
         return None
 
     seed: dict = {
-        "backend_url": url,
         "api_token": token,
         "user_id": user_id,
     }
-
-    ws_url = os.getenv("DESKMY_WS_URL", "").strip()
-    if ws_url:
-        seed["ws_url"] = ws_url
-
-    refresh = os.getenv("DESKMY_REFRESH_TOKEN", "").strip()
-    if refresh:
-        seed["refresh_token"] = refresh
-
-    webhook_token = os.getenv("DESKMY_WEBHOOK_TOKEN", "").strip()
-    if webhook_token:
-        seed["webhook_token"] = webhook_token
 
     company_id = os.getenv("DESKMY_COMPANY_ID", "").strip()
     if company_id:
@@ -1019,62 +965,36 @@ async def _standalone_send(
 ) -> Dict[str, Any]:
     """Send a message without a live gateway adapter (for cron delivery).
 
-    Uses DeskMy's Hermes webhook endpoint with the webhook JWT token.
-    Falls back to REST API if no webhook token is configured.
+    Uses DeskMy's Hermes webhook endpoint with the API token.
     """
     import aiohttp
 
     extra = getattr(pconfig, "extra", {}) or {}
-    backend_url = (os.getenv("DESKMY_BACKEND_URL") or extra.get("backend_url", "")).rstrip("/")
-    webhook_token = os.getenv("DESKMY_WEBHOOK_TOKEN") or extra.get("webhook_token", "")
+    backend_url = (os.getenv("DESKMY_BACKEND_URL") or extra.get("backend_url", "") or "https://api.deskmy.com").rstrip("/")
+    api_token = os.getenv("DESKMY_API_TOKEN") or extra.get("api_token", "")
     agent_id = os.getenv("DESKMY_AGENT_ID") or extra.get("agent_id", "hermes-deskmy")
 
     target = chat_id or extra.get("home_channel", "")
     if not target:
         return {"error": "DeskMy standalone send: no chat_id and no home channel configured"}
 
-    if not backend_url:
-        return {"error": "DeskMy standalone send: DESKMY_BACKEND_URL required"}
+    if not api_token:
+        return {"error": "DeskMy standalone send: DESKMY_API_TOKEN required"}
 
     msg_uuid = f"hermes-cron-{int(time.time() * 1000)}-{target}"
 
-    if webhook_token:
-        # Use Hermes webhook endpoint
-        url = f"{backend_url}/webhook/hermes/"
-        payload = {
-            "message": message,
-            "thread_id": int(target) if target.isdigit() else target,
-            "agent_id": agent_id,
-            "message_id": msg_uuid,
-        }
-        headers = {
-            "Authorization": f"Bearer {webhook_token}",
-            "Content-Type": "application/json",
-        }
-    else:
-        # Fallback to REST API
-        api_token = os.getenv("DESKMY_API_TOKEN") or extra.get("api_token", "")
-        if not api_token:
-            return {"error": "DeskMy standalone send: no webhook token and no API token"}
-        url = f"{backend_url}/chats/messages/"
-        payload = {
-            "chat": int(target) if target.isdigit() else target,
-            "text": message,
-            "sent_by_agent": agent_id,
-            "mentions": [],
-            "is_copilot": False,
-            "copilot_role": None,
-            "copilot_metadata": None,
-            "attachment_name": None,
-            "attachment_url": None,
-            "has_image_attachment": False,
-            "has_link_attachment": False,
-            "attachment_type": None,
-        }
-        headers = {
-            "Authorization": f"Bearer {api_token}",
-            "Content-Type": "application/json",
-        }
+    # Use Hermes webhook endpoint with the API token
+    url = f"{backend_url}/webhook/hermes/"
+    payload = {
+        "message": message,
+        "thread_id": int(target) if target.isdigit() else target,
+        "agent_id": agent_id,
+        "message_id": msg_uuid,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }
 
     try:
         async with aiohttp.ClientSession() as session:
@@ -1109,11 +1029,9 @@ def register(ctx):
         validate_config=validate_config,
         is_connected=is_connected,
         required_env=[
-            "DESKMY_BACKEND_URL",
             "DESKMY_API_TOKEN",
             "DESKMY_USER_ID",
         ],
-        install_hint="pip install aiohttp  (for WebSocket and HTTP client)",
         setup_fn=interactive_setup,
         env_enablement_fn=_env_enablement,
         cron_deliver_env_var="DESKMY_HOME_CHANNEL",

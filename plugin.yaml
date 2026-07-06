@@ -8,33 +8,18 @@ description: >
   receiving and uses DeskMy's dedicated Hermes webhook endpoints for
   sending messages and creating threads. Supports JWT token refresh,
   REST polling fallback, and cron delivery via standalone webhook sender.
+  Backend URL (api.deskmy.com) and WebSocket URL are hardcoded defaults.
 author: DeskMy
 requires_env:
-  - name: DESKMY_BACKEND_URL
-    description: "DeskMy REST API base URL (e.g. https://api.deskmy.com)"
-    prompt: "DeskMy backend URL"
-    password: false
-  - name: DESKMY_WEBHOOK_TOKEN
-    description: "Hermes webhook JWT token (generate via: python generate_hermes_token.py user@example.com in DeskMy backend)"
-    prompt: "DeskMy Hermes webhook token"
-    password: true
   - name: DESKMY_API_TOKEN
-    description: "JWT access token for REST API and WebSocket auth (obtained via POST /auth/token/)"
-    prompt: "DeskMy JWT access token"
+    description: "JWT access token (shown in DeskMy after creating a Hermes agent) — used for REST API, WebSocket, and webhook endpoints"
+    prompt: "DeskMy API token"
     password: true
   - name: DESKMY_USER_ID
     description: "Your DeskMy user ID (integer) for WebSocket connection"
     prompt: "DeskMy user ID"
     password: false
 optional_env:
-  - name: DESKMY_WS_URL
-    description: "WebSocket URL (if different from backend URL, e.g. wss://api.deskmy.com:9001)"
-    prompt: "DeskMy WebSocket URL"
-    password: false
-  - name: DESKMY_REFRESH_TOKEN
-    description: "JWT refresh token for auto-renewal when access token expires (10 days)"
-    prompt: "DeskMy JWT refresh token"
-    password: true
   - name: DESKMY_COMPANY_ID
     description: "Company ID for WebSocket connection"
     prompt: "DeskMy company ID"
