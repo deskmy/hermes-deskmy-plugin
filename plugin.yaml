@@ -1,0 +1,61 @@
+name: deskmy-platform
+label: DeskMy
+kind: platform
+version: 1.0.0
+description: >
+  DeskMy gateway adapter for Hermes Agent.
+  Connects to a DeskMy instance via WebSocket for real-time message
+  receiving and uses DeskMy's dedicated Hermes webhook endpoints for
+  sending messages and creating threads. Supports JWT token refresh,
+  REST polling fallback, and cron delivery via standalone webhook sender.
+author: DeskMy
+requires_env:
+  - name: DESKMY_BACKEND_URL
+    description: "DeskMy REST API base URL (e.g. https://api.deskmy.com)"
+    prompt: "DeskMy backend URL"
+    password: false
+  - name: DESKMY_WEBHOOK_TOKEN
+    description: "Hermes webhook JWT token (generate via: python generate_hermes_token.py user@example.com in DeskMy backend)"
+    prompt: "DeskMy Hermes webhook token"
+    password: true
+  - name: DESKMY_API_TOKEN
+    description: "JWT access token for REST API and WebSocket auth (obtained via POST /auth/token/)"
+    prompt: "DeskMy JWT access token"
+    password: true
+  - name: DESKMY_USER_ID
+    description: "Your DeskMy user ID (integer) for WebSocket connection"
+    prompt: "DeskMy user ID"
+    password: false
+optional_env:
+  - name: DESKMY_WS_URL
+    description: "WebSocket URL (if different from backend URL, e.g. wss://api.deskmy.com:9001)"
+    prompt: "DeskMy WebSocket URL"
+    password: false
+  - name: DESKMY_REFRESH_TOKEN
+    description: "JWT refresh token for auto-renewal when access token expires (10 days)"
+    prompt: "DeskMy JWT refresh token"
+    password: true
+  - name: DESKMY_COMPANY_ID
+    description: "Company ID for WebSocket connection"
+    prompt: "DeskMy company ID"
+    password: false
+  - name: DESKMY_ALLOWED_USERS
+    description: "Comma-separated DeskMy user IDs allowed to talk to the bot"
+    prompt: "Allowed user IDs (comma-separated, or empty for all)"
+    password: false
+  - name: DESKMY_HOME_CHANNEL
+    description: "Default chat/thread ID for cron / notification delivery"
+    prompt: "Home channel ID (or empty)"
+    password: false
+  - name: DESKMY_AGENT_ID
+    description: "Agent UUID used as sent_by_agent for messages sent via webhook (default: hermes-deskmy)"
+    prompt: "Agent UUID for message attribution"
+    password: false
+  - name: DESKMY_USE_POLLING
+    description: "Force REST polling instead of WebSocket (set to true/1/yes)"
+    prompt: "Use polling instead of WebSocket? (true/false)"
+    password: false
+  - name: DESKMY_POLL_INTERVAL
+    description: "Polling interval in seconds when using REST polling (default: 3)"
+    prompt: "Polling interval in seconds"
+    password: false
